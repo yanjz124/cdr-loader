@@ -49,6 +49,17 @@ export interface Profile {
   folder: string;
   format: string;
   enabled: boolean;
+  installed: boolean;
+  aircraftPath: string | null;
+}
+
+export interface BulkReport {
+  requested: number;
+  imported: number;
+  failed: number;
+  totalUnresolved: number;
+  routesWithUnresolved: number;
+  sampleWarnings: string[];
 }
 
 export interface Settings {
@@ -114,5 +125,10 @@ export const api = {
     invoke<ImportReport>("import_route", { rcode, profileIds }),
   removeRoute: (rcode: string, profileIds: string[]) =>
     invoke<string[]>("remove_route", { rcode, profileIds }),
+  importAll: (filter: QueryFilter, profileIds: string[]) =>
+    invoke<BulkReport>("import_all", { filter, profileIds }),
+  updateAll: (profileIds: string[]) => invoke<BulkReport>("update_all", { profileIds }),
+  removeAll: (profileIds: string[]) => invoke<number>("remove_all", { profileIds }),
+  refreshProfiles: () => invoke<Settings>("refresh_profiles"),
   listImported: () => invoke<LedgerEntry[]>("list_imported"),
 };

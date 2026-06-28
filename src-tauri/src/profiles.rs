@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Profile {
     pub id: String,
     pub name: String,
@@ -9,6 +10,12 @@ pub struct Profile {
     /// Output format adapter. Currently only `fms_v11`.
     pub format: String,
     pub enabled: bool,
+    /// Whether the add-on aircraft was found in the X-Plane install.
+    #[serde(default)]
+    pub installed: bool,
+    /// Detected aircraft folder, if installed.
+    #[serde(default)]
+    pub aircraft_path: Option<String>,
 }
 
 /// `<root>/Output/FMS plans` — the shared folder all three v1 targets read.
@@ -16,9 +23,52 @@ pub fn fms_plans_dir(xplane_root: &Path) -> PathBuf {
     xplane_root.join("Output").join("FMS plans")
 }
 
-/// The three default profiles for an X-Plane 12 install (all share the FMS plans folder).
+/// Top-level directory names under `<root>/Aircraft`.
+fn aircraft_dirs(xplane_root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(xplane_root.join("Aircraft")) {
+        for e in rd.flatten() {
+            if e.path().is_dir() {
+                out.push(e.path());
+            }
+        }
+    }
+    out
+}
+
+fn dir_name_lower(p: &Path) -> String {
+    p.file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// Zibo Mod: folder named `B737-800X`/`Zibo…`, or any aircraft folder containing the
+/// `plugins/zibomod` plugin (the definitive marker).
+pub fn detect_zibo(xplane_root: &Path) -> Option<PathBuf> {
+    for d in aircraft_dirs(xplane_root) {
+        let n = dir_name_lower(&d);
+        if n.contains("zibo") || n.contains("737-800x") || d.join("plugins").join("zibomod").is_dir()
+        {
+            return Some(d);
+        }
+    }
+    None
+}
+
+/// ToLiss: any aircraft folder whose name starts with `ToLiss` (A319/A320/A321/A330/A340).
+pub fn detect_toliss(xplane_root: &Path) -> Option<PathBuf> {
+    aircraft_dirs(xplane_root)
+        .into_iter()
+        .find(|d| dir_name_lower(d).starts_with("toliss"))
+}
+
+/// Build the three default profiles, detecting which add-ons are installed.
 pub fn default_profiles(xplane_root: &Path) -> Vec<Profile> {
     let folder = fms_plans_dir(xplane_root).display().to_string();
+    let zibo = detect_zibo(xplane_root);
+    let toliss = detect_toliss(xplane_root);
+
     vec![
         Profile {
             id: "xp12".into(),
@@ -26,20 +76,26 @@ pub fn default_profiles(xplane_root: &Path) -> Vec<Profile> {
             folder: folder.clone(),
             format: "fms_v11".into(),
             enabled: true,
+            installed: true, // the sim itself
+            aircraft_path: None,
         },
         Profile {
             id: "zibo".into(),
             name: "Zibo Mod 737-800".into(),
             folder: folder.clone(),
             format: "fms_v11".into(),
-            enabled: true,
+            enabled: zibo.is_some(),
+            installed: zibo.is_some(),
+            aircraft_path: zibo.map(|p| p.display().to_string()),
         },
         Profile {
             id: "toliss".into(),
-            name: "ToLiss Airbus (A319/20/21/40)".into(),
+            name: "ToLiss Airbus".into(),
             folder,
             format: "fms_v11".into(),
-            enabled: true,
+            enabled: toliss.is_some(),
+            installed: toliss.is_some(),
+            aircraft_path: toliss.map(|p| p.display().to_string()),
         },
     ]
 }

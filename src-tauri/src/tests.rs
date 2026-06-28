@@ -183,6 +183,8 @@ fn real_import_roundtrip() {
         folder: out_dir.display().to_string(),
         format: "fms_v11".into(),
         enabled: true,
+        installed: true,
+        aircraft_path: None,
     }];
     inner.cdrs = vec![cdr(
         "ABECLTGV",
@@ -235,6 +237,60 @@ fn emit_real_fms_to_xplane() {
             report.unresolved
         );
     }
+}
+
+/// Verify add-on detection + bulk import/remove against the real install.
+#[test]
+#[ignore]
+fn real_detect_and_bulk() {
+    use crate::profiles;
+    use crate::state::Inner;
+
+    let root = std::path::Path::new("H:\\X-Plane 12");
+    if !root.exists() {
+        eprintln!("X-Plane not present; skipping");
+        return;
+    }
+    let zibo = profiles::detect_zibo(root);
+    let toliss = profiles::detect_toliss(root);
+    eprintln!("zibo: {:?}", zibo);
+    eprintln!("toliss: {:?}", toliss);
+    assert!(zibo.is_some(), "Zibo should be detected");
+    assert!(toliss.is_some(), "ToLiss should be detected");
+
+    let profs = profiles::default_profiles(root);
+    assert!(profs.iter().find(|p| p.id == "zibo").unwrap().installed);
+    assert!(profs.iter().find(|p| p.id == "toliss").unwrap().installed);
+
+    // Bulk import a few routes into a temp folder, then delete all.
+    let out = std::env::temp_dir().join("cdrloader_bulk_out");
+    let _ = std::fs::remove_dir_all(&out);
+    let mut inner = Inner::new(std::env::temp_dir().join("cdrloader_bulk_data"));
+    inner.ledger.entries.clear();
+    inner.settings.xplane_path = Some(root.display().to_string());
+    inner.settings.profiles = vec![crate::profiles::Profile {
+        id: "zibo".into(),
+        name: "Zibo".into(),
+        folder: out.display().to_string(),
+        format: "fms_v11".into(),
+        enabled: true,
+        installed: true,
+        aircraft_path: None,
+    }];
+    inner.cdrs = vec![
+        cdr("ABECLTGV", "KABE", "KCLT", "KABE LRP EMI GVE AIROW CHSLY7 KCLT"),
+        cdr("ABQATLER", "KABQ", "KATL", "KABQ CNX J15 CME BGS SAT Q24 LSU SHYRE HOBTT3 KATL"),
+    ];
+    let rcodes = vec!["ABECLTGV".to_string(), "ABQATLER".to_string()];
+    let rep = crate::importer::import_many(&mut inner, &rcodes, &["zibo".to_string()]).unwrap();
+    eprintln!("bulk: {:?}", rep);
+    assert_eq!(rep.imported, 2);
+    assert_eq!(rep.failed, 0);
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2);
+
+    let removed = crate::importer::remove_all(&mut inner, &[]).unwrap();
+    assert_eq!(removed, 2);
+    assert!(inner.ledger.entries.is_empty());
 }
 
 /// Big end-to-end check: download the LIVE FAA database, then convert every route

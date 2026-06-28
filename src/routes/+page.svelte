@@ -18,9 +18,10 @@
   let imported = $state<LedgerEntry[]>([]);
   let importedSet = $derived(new Set(imported.map((e) => e.rcode)));
 
-  let busy = $state({ db: false, nav: false, query: false, preview: false, import: false });
+  let busy = $state({ db: false, nav: false, query: false, preview: false, import: false, bulk: false });
   let toast = $state<{ kind: string; text: string } | null>(null);
   let showSettings = $state(false);
+  let bulkSel = $state<Record<string, boolean>>({});
 
   function flash(kind: string, text: string) {
     toast = { kind, text };
@@ -31,13 +32,25 @@
     return v === "3" ? "Q-route" : v === "2" ? "RNAV" : v === "1" ? "Basic" : v;
   }
 
+  function initBulkSel() {
+    for (const p of settings?.profiles ?? []) bulkSel[p.id] = p.enabled;
+  }
+  function selectedBulkIds(): string[] {
+    return Object.entries(bulkSel).filter(([, v]) => v).map(([k]) => k);
+  }
+
   onMount(async () => {
     settings = await api.getSettings();
     db = await api.dbStatus();
     imported = await api.listImported();
-    if (settings.xplanePath) refreshNav();
+    if (!settings.xplanePath) {
+      detected = await api.autodetectXplane();
+      if (detected.length >= 1) await chooseXplane(detected[0]); // auto-set the detected install
+    } else {
+      refreshNav();
+    }
+    initBulkSel();
     if (db.state !== "missing") runQuery();
-    if (!settings.xplanePath) detected = await api.autodetectXplane();
   });
 
   async function refreshNav() {
@@ -65,6 +78,7 @@
   async function chooseXplane(path: string) {
     try {
       settings = await api.setXplanePath(path);
+      initBulkSel();
       flash("ok", "X-Plane location set.");
       refreshNav();
     } catch (e) {
@@ -72,14 +86,79 @@
     }
   }
 
+  async function refreshAddons() {
+    try {
+      settings = await api.refreshProfiles();
+      initBulkSel();
+      flash("ok", "Re-scanned installed add-ons.");
+    } catch (e) {
+      flash("err", `${e}`);
+    }
+  }
+
+  function buildFilter(): Record<string, string> {
+    const f: Record<string, string> = {};
+    for (const [k, v] of Object.entries(filter)) if (v.trim()) f[k] = v.trim();
+    return f;
+  }
+
   async function runQuery() {
     busy.query = true;
     try {
-      const f: any = { limit: 500 };
-      for (const [k, v] of Object.entries(filter)) if (v.trim()) f[k] = v.trim();
-      results = await api.queryCdrs(f);
+      results = await api.queryCdrs({ ...buildFilter(), limit: 500 });
     } finally {
       busy.query = false;
+    }
+  }
+
+  async function importAll() {
+    const ids = selectedBulkIds();
+    if (!ids.length) return flash("err", "Select at least one add-on for bulk actions.");
+    if (!nav?.loaded) return flash("err", "Navdata not loaded.");
+    const n = results?.total ?? 0;
+    if (!n) return flash("err", "No routes match the current filter.");
+    if (!confirm(`Import all ${n.toLocaleString()} matching route(s) into Output/FMS plans? This writes ${n.toLocaleString()} .fms files.`)) return;
+    busy.bulk = true;
+    try {
+      const r = await api.importAll(buildFilter(), ids);
+      imported = await api.listImported();
+      const extra = r.routesWithUnresolved ? `, ${r.routesWithUnresolved} with unresolved fixes` : "";
+      const fail = r.failed ? `, ${r.failed} failed` : "";
+      flash(r.routesWithUnresolved ? "warn" : "ok", `Imported ${r.imported.toLocaleString()} route(s)${fail}${extra}.`);
+    } catch (e) {
+      flash("err", `${e}`);
+    } finally {
+      busy.bulk = false;
+    }
+  }
+
+  async function updateAllImported() {
+    if (!imported.length) return flash("err", "Nothing imported yet.");
+    if (!nav?.loaded) return flash("err", "Navdata not loaded.");
+    busy.bulk = true;
+    try {
+      const r = await api.updateAll([]);
+      imported = await api.listImported();
+      flash("ok", `Updated ${r.imported.toLocaleString()} imported route(s) to AIRAC ${nav.cycle}.`);
+    } catch (e) {
+      flash("err", `${e}`);
+    } finally {
+      busy.bulk = false;
+    }
+  }
+
+  async function deleteAllImported() {
+    if (!imported.length) return;
+    if (!confirm(`Delete all ${imported.length} imported .fms file(s) from Output/FMS plans?`)) return;
+    busy.bulk = true;
+    try {
+      const n = await api.removeAll([]);
+      imported = await api.listImported();
+      flash("ok", `Deleted ${n} file(s).`);
+    } catch (e) {
+      flash("err", `${e}`);
+    } finally {
+      busy.bulk = false;
     }
   }
 
@@ -215,10 +294,21 @@
     </div>
     <div class="row">
       <strong>Add-ons:</strong>
+      <button onclick={refreshAddons}>Re-scan</button>
+      <span class="dim small">all write to the shared <code>Output/FMS plans</code> folder</span>
+    </div>
+    <div class="addon-list">
       {#each settings.profiles as p}
-        <span class="profile-chip">{p.name}</span>
+        <div class="addon-row">
+          <span class="addon-name">{p.name}</span>
+          {#if p.installed}
+            <span class="badge ok">✓ installed</span>
+          {:else}
+            <span class="badge off">not found</span>
+          {/if}
+          {#if p.aircraftPath}<span class="mono small dim path">{p.aircraftPath}</span>{/if}
+        </div>
       {/each}
-      <span class="dim small">all share <code>Output/FMS plans</code></span>
     </div>
   </section>
 {/if}
@@ -243,6 +333,30 @@
       <div class="result-meta">
         Showing {results.returned.toLocaleString()} of {results.total.toLocaleString()} matching routes
         {#if results.total > results.returned}<span class="dim">— refine your filter to narrow down</span>{/if}
+      </div>
+
+      <div class="bulk-bar">
+        <span class="bulk-label">Bulk into:</span>
+        <div class="bulk-profiles">
+          {#each settings?.profiles ?? [] as p}
+            <label class:dim={!p.installed}>
+              <input type="checkbox" bind:checked={bulkSel[p.id]} style="width:auto" />
+              {p.name}{#if !p.installed}<span class="small"> (not installed)</span>{/if}
+            </label>
+          {/each}
+        </div>
+        <div class="bulk-actions">
+          <button class="primary" disabled={busy.bulk || !nav?.loaded} onclick={importAll}>
+            Import all {results.total.toLocaleString()} matching
+          </button>
+          <button disabled={busy.bulk || !nav?.loaded || !imported.length} onclick={updateAllImported}>
+            Update all imported ({imported.length})
+          </button>
+          <button class="danger" disabled={busy.bulk || !imported.length} onclick={deleteAllImported}>
+            Delete all ({imported.length})
+          </button>
+          {#if busy.bulk}<span class="dim">working…</span>{/if}
+        </div>
       </div>
       <div class="table-wrap">
         <table>
@@ -401,6 +515,18 @@
   }
   .settings-panel .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 5px 0; }
   .profile-chip { background: var(--bg-elev2); border: 1px solid var(--border); border-radius: 6px; padding: 3px 8px; font-size: 12px; }
+  .addon-list { display: flex; flex-direction: column; gap: 4px; margin: 4px 0 2px; padding-left: 4px; }
+  .addon-row { display: flex; align-items: center; gap: 10px; }
+  .addon-name { min-width: 200px; }
+  .badge { font-size: 11px; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--border); }
+  .badge.ok { color: var(--green); border-color: var(--green); }
+  .badge.off { color: var(--text-dim); }
+  .addon-row .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 520px; }
+  .bulk-bar { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; background: var(--bg-elev); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; margin: 0 2px 12px; }
+  .bulk-label { color: var(--text-dim); font-size: 12px; }
+  .bulk-profiles { display: flex; gap: 12px; flex-wrap: wrap; }
+  .bulk-profiles label { font-size: 12px; display: flex; align-items: center; gap: 5px; }
+  .bulk-actions { display: flex; gap: 8px; align-items: center; margin-left: auto; flex-wrap: wrap; }
   .ok-text { color: var(--green); font-weight: 600; }
   .err-text { color: var(--red); }
   .dim { color: var(--text-dim); }

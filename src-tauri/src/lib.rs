@@ -11,7 +11,7 @@ mod route;
 mod state;
 
 use cdr_db::DbStatus;
-use importer::ImportReport;
+use importer::{BulkReport, ImportReport};
 use model::{Cdr, QueryFilter, QueryResult};
 use profiles::Profile;
 use state::{Inner, LedgerEntry, Settings};
@@ -232,6 +232,58 @@ fn remove_route(
 }
 
 #[tauri::command]
+async fn import_all(
+    state: State<'_, Shared>,
+    filter: QueryFilter,
+    profile_ids: Vec<String>,
+) -> Result<BulkReport, String> {
+    let arc = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let mut inner = lock(&arc);
+        let rcodes = query::matching_rcodes(&inner.cdrs, &filter);
+        importer::import_many(&mut inner, &rcodes, &profile_ids).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn update_all(state: State<'_, Shared>, profile_ids: Vec<String>) -> Result<BulkReport, String> {
+    let arc = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let mut inner = lock(&arc);
+        importer::update_all(&mut inner, &profile_ids).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn remove_all(state: State<'_, Shared>, profile_ids: Vec<String>) -> Result<usize, String> {
+    let arc = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let mut inner = lock(&arc);
+        importer::remove_all(&mut inner, &profile_ids).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Re-detect installed add-ons for the configured X-Plane install.
+#[tauri::command]
+fn refresh_profiles(state: State<'_, Shared>) -> Result<Settings, String> {
+    let mut inner = lock(&state);
+    let path = inner
+        .settings
+        .xplane_path
+        .clone()
+        .ok_or_else(|| "X-Plane path not set".to_string())?;
+    inner.settings.profiles = profiles::default_profiles(Path::new(&path));
+    inner.save_settings().map_err(|e| e.to_string())?;
+    Ok(inner.settings.clone())
+}
+
+#[tauri::command]
 fn list_imported(state: State<'_, Shared>) -> Vec<LedgerEntry> {
     let mut v: Vec<LedgerEntry> = lock(&state).ledger.entries.values().cloned().collect();
     v.sort_by(|a, b| a.rcode.cmp(&b.rcode));
@@ -267,6 +319,10 @@ pub fn run() {
             preview_route,
             import_route,
             remove_route,
+            import_all,
+            update_all,
+            remove_all,
+            refresh_profiles,
             list_imported,
         ])
         .run(tauri::generate_context!())

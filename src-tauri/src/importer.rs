@@ -17,55 +17,67 @@ pub struct ImportReport {
     pub fms_preview: String,
 }
 
-/// Generate the `.fms` for `rcode` and write it into each selected profile's folder.
-pub fn import(inner: &mut Inner, rcode: &str, profile_ids: &[String]) -> Result<ImportReport> {
-    let cdr = inner
-        .find_cdr(rcode)
-        .ok_or_else(|| anyhow!("route '{rcode}' not found in database"))?;
-    inner.ensure_navdata()?;
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkReport {
+    pub requested: usize,
+    pub imported: usize,
+    pub failed: usize,
+    pub total_unresolved: usize,
+    pub routes_with_unresolved: usize,
+    pub sample_warnings: Vec<String>,
+}
 
-    // Build plan (needs navdata + airports concurrently as shared borrows).
-    let _ = inner.airports();
-    let nav = inner.navdata.as_ref().unwrap();
-    let apts = inner.airports.as_ref().unwrap();
-    let plan = route::build_plan(&cdr, nav, apts);
-    let include_proc = inner.settings.include_procedures;
-    let fms = fms_writer::render(&plan, include_proc);
-    let fname = fms_writer::filename(&plan.rcode);
-    let unresolved = plan.legs.iter().filter(|l| !l.resolved).count();
-
-    // Resolve target folders from the selected profiles.
+/// (profile_id, folder) pairs for the selected profiles.
+fn targets(inner: &Inner, profile_ids: &[String]) -> Vec<(String, String)> {
     let wanted: HashSet<&str> = profile_ids.iter().map(|s| s.as_str()).collect();
-    let targets: Vec<(String, String)> = inner
+    inner
         .settings
         .profiles
         .iter()
         .filter(|p| wanted.contains(p.id.as_str()))
         .map(|p| (p.id.clone(), p.folder.clone()))
-        .collect();
-    if targets.is_empty() {
-        return Err(anyhow!("no matching enabled profiles to import into"));
-    }
+        .collect()
+}
 
+/// Render one CDR's `.fms`. Assumes navdata + airports are already loaded.
+fn render_one(inner: &Inner, rcode: &str) -> Result<(String, String, usize, Vec<String>)> {
+    let cdr = inner
+        .find_cdr(rcode)
+        .ok_or_else(|| anyhow!("route '{rcode}' not found in database"))?;
+    let nav = inner.navdata.as_ref().ok_or_else(|| anyhow!("navdata not loaded"))?;
+    let apts = inner.airports.as_ref().ok_or_else(|| anyhow!("airports not loaded"))?;
+    let plan = route::build_plan(&cdr, nav, apts);
+    let fms = fms_writer::render(&plan, inner.settings.include_procedures);
+    let fname = fms_writer::filename(&plan.rcode);
+    let unresolved = plan.legs.iter().filter(|l| !l.resolved).count();
+    Ok((fms, fname, unresolved, plan.warnings))
+}
+
+/// Write `content` once per unique folder; return ledger entries for every requested profile.
+fn write_route(targets: &[(String, String)], fname: &str, content: &str) -> Result<Vec<LedgerFile>> {
     let mut written = Vec::new();
-    for (pid, folder) in &targets {
+    let mut done: HashSet<String> = HashSet::new();
+    for (pid, folder) in targets {
         let dir = Path::new(folder);
-        std::fs::create_dir_all(dir)
-            .map_err(|e| anyhow!("could not create '{}': {e}", dir.display()))?;
-        let path = dir.join(&fname);
-        std::fs::write(&path, fms.as_bytes())
-            .map_err(|e| anyhow!("could not write '{}': {e}", path.display()))?;
+        let path = dir.join(fname);
+        let path_str = path.display().to_string();
+        if done.insert(path_str.clone()) {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| anyhow!("could not create '{}': {e}", dir.display()))?;
+            std::fs::write(&path, content.as_bytes())
+                .map_err(|e| anyhow!("could not write '{}': {e}", path.display()))?;
+        }
         written.push(LedgerFile {
             profile_id: pid.clone(),
-            path: path.display().to_string(),
+            path: path_str,
         });
     }
+    Ok(written)
+}
 
-    // Record in the ledger (merge files across re-imports to different profiles).
-    let key = plan.rcode.clone();
-    let effective = crate::cdr_db::load_meta(&inner.data_dir).effective;
-    let mut files = written.clone();
-    if let Some(prev) = inner.ledger.entries.get(&key) {
+fn ledger_put(inner: &mut Inner, rcode: &str, mut files: Vec<LedgerFile>, effective: Option<String>) {
+    if let Some(prev) = inner.ledger.entries.get(rcode) {
         for f in &prev.files {
             if !files.iter().any(|w| w.path == f.path) {
                 files.push(f.clone());
@@ -73,26 +85,118 @@ pub fn import(inner: &mut Inner, rcode: &str, profile_ids: &[String]) -> Result<
         }
     }
     inner.ledger.entries.insert(
-        key.clone(),
+        rcode.to_string(),
         LedgerEntry {
-            rcode: key,
+            rcode: rcode.to_string(),
             files,
             imported_at: Utc::now().format("%Y-%m-%d %H:%M").to_string(),
             effective,
         },
     );
+}
+
+/// Import a single route into the selected profiles, returning a detailed report + preview.
+pub fn import(inner: &mut Inner, rcode: &str, profile_ids: &[String]) -> Result<ImportReport> {
+    inner.ensure_navdata()?;
+    let _ = inner.airports();
+
+    let (fms, fname, unresolved, warnings) = render_one(inner, rcode)?;
+    let tgts = targets(inner, profile_ids);
+    if tgts.is_empty() {
+        return Err(anyhow!("no matching profiles to import into"));
+    }
+    let written = write_route(&tgts, &fname, &fms)?;
+    let key = fname.trim_end_matches(".fms").to_string();
+    let effective = crate::cdr_db::load_meta(&inner.data_dir).effective;
+    ledger_put(inner, &key, written.clone(), effective);
     inner.save_ledger()?;
 
     Ok(ImportReport {
-        rcode: plan.rcode,
+        rcode: key,
         written,
-        warnings: plan.warnings,
+        warnings,
         unresolved,
         fms_preview: fms,
     })
 }
 
-/// Delete the `.fms` files for `rcode` (from the given profiles, or all if empty) and update the ledger.
+/// Import many routes into the selected profiles. Ledger is saved once at the end.
+pub fn import_many(inner: &mut Inner, rcodes: &[String], profile_ids: &[String]) -> Result<BulkReport> {
+    inner.ensure_navdata()?;
+    let _ = inner.airports();
+
+    let tgts = targets(inner, profile_ids);
+    if tgts.is_empty() {
+        return Err(anyhow!("no matching profiles to import into"));
+    }
+    let effective = crate::cdr_db::load_meta(&inner.data_dir).effective;
+
+    // Phase A: render everything (immutable borrow of inner via render_one).
+    struct Rendered {
+        key: String,
+        fname: String,
+        fms: String,
+        unresolved: usize,
+        warnings: Vec<String>,
+    }
+    let mut rendered: Vec<Rendered> = Vec::with_capacity(rcodes.len());
+    let mut report = BulkReport {
+        requested: rcodes.len(),
+        ..Default::default()
+    };
+    for rc in rcodes {
+        match render_one(inner, rc) {
+            Ok((fms, fname, unresolved, warnings)) => {
+                let key = fname.trim_end_matches(".fms").to_string();
+                rendered.push(Rendered { key, fname, fms, unresolved, warnings });
+            }
+            Err(_) => report.failed += 1,
+        }
+    }
+
+    // Phase B: write files + update ledger (mutable).
+    for r in &rendered {
+        match write_route(&tgts, &r.fname, &r.fms) {
+            Ok(files) => {
+                ledger_put(inner, &r.key, files, effective.clone());
+                report.imported += 1;
+                report.total_unresolved += r.unresolved;
+                if r.unresolved > 0 {
+                    report.routes_with_unresolved += 1;
+                }
+                if !r.warnings.is_empty() && report.sample_warnings.len() < 10 {
+                    report.sample_warnings.push(format!("{}: {}", r.key, r.warnings[0]));
+                }
+            }
+            Err(_) => report.failed += 1,
+        }
+    }
+    inner.save_ledger()?;
+    Ok(report)
+}
+
+/// Re-import every route currently in the ledger (e.g. after a database/AIRAC update).
+pub fn update_all(inner: &mut Inner, profile_ids: &[String]) -> Result<BulkReport> {
+    let rcodes: Vec<String> = inner.ledger.entries.keys().cloned().collect();
+    if rcodes.is_empty() {
+        return Ok(BulkReport::default());
+    }
+    // Use the requested profiles, or fall back to every profile referenced in the ledger.
+    let profiles: Vec<String> = if profile_ids.is_empty() {
+        let mut s: HashSet<String> = HashSet::new();
+        for e in inner.ledger.entries.values() {
+            for f in &e.files {
+                s.insert(f.profile_id.clone());
+            }
+        }
+        s.into_iter().collect()
+    } else {
+        profile_ids.to_vec()
+    };
+    import_many(inner, &rcodes, &profiles)
+}
+
+/// Delete the `.fms` files for `rcode` (from the given profiles, or all if empty).
 pub fn remove(inner: &mut Inner, rcode: &str, profile_ids: &[String]) -> Result<Vec<String>> {
     let key = rcode.trim().to_ascii_uppercase();
     let entry = inner
@@ -102,20 +206,22 @@ pub fn remove(inner: &mut Inner, rcode: &str, profile_ids: &[String]) -> Result<
         .cloned()
         .ok_or_else(|| anyhow!("route '{key}' is not in the import ledger"))?;
 
-    let filter_all = profile_ids.is_empty();
+    let all = profile_ids.is_empty();
     let wanted: HashSet<&str> = profile_ids.iter().map(|s| s.as_str()).collect();
 
     let mut removed = Vec::new();
     let mut kept = Vec::new();
+    let mut deleted_paths: HashSet<String> = HashSet::new();
     for f in entry.files {
-        if filter_all || wanted.contains(f.profile_id.as_str()) {
-            let _ = std::fs::remove_file(&f.path);
-            removed.push(f.path);
+        if all || wanted.contains(f.profile_id.as_str()) {
+            if deleted_paths.insert(f.path.clone()) {
+                let _ = std::fs::remove_file(&f.path);
+                removed.push(f.path);
+            }
         } else {
             kept.push(f);
         }
     }
-
     if kept.is_empty() {
         inner.ledger.entries.remove(&key);
     } else if let Some(e) = inner.ledger.entries.get_mut(&key) {
@@ -123,4 +229,43 @@ pub fn remove(inner: &mut Inner, rcode: &str, profile_ids: &[String]) -> Result<
     }
     inner.save_ledger()?;
     Ok(removed)
+}
+
+/// Delete every imported `.fms` (optionally only for the given profiles). Returns files removed.
+pub fn remove_all(inner: &mut Inner, profile_ids: &[String]) -> Result<usize> {
+    let keys: Vec<String> = inner.ledger.entries.keys().cloned().collect();
+    let mut count = 0;
+    for k in keys {
+        count += remove_silent(inner, &k, profile_ids);
+    }
+    inner.save_ledger()?;
+    Ok(count)
+}
+
+/// Like `remove` but doesn't save the ledger each call (caller saves once).
+fn remove_silent(inner: &mut Inner, rcode: &str, profile_ids: &[String]) -> usize {
+    let Some(entry) = inner.ledger.entries.get(rcode).cloned() else {
+        return 0;
+    };
+    let all = profile_ids.is_empty();
+    let wanted: HashSet<&str> = profile_ids.iter().map(|s| s.as_str()).collect();
+    let mut kept = Vec::new();
+    let mut deleted: HashSet<String> = HashSet::new();
+    let mut count = 0;
+    for f in entry.files {
+        if all || wanted.contains(f.profile_id.as_str()) {
+            if deleted.insert(f.path.clone()) {
+                let _ = std::fs::remove_file(&f.path);
+                count += 1;
+            }
+        } else {
+            kept.push(f);
+        }
+    }
+    if kept.is_empty() {
+        inner.ledger.entries.remove(rcode);
+    } else if let Some(e) = inner.ledger.entries.get_mut(rcode) {
+        e.files = kept;
+    }
+    count
 }
