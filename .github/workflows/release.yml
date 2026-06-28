@@ -1,0 +1,47 @@
+name: release
+
+# Build and publish a GitHub Release whenever a version tag (e.g. v0.1.0) is pushed.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: npm install
+
+      - name: Build app and publish release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: "CDR Loader ${{ github.ref_name }}"
+          releaseBody: |
+            Download `CDR Loader_x.y.z_x64-setup.exe` below and run it to install.
+
+            On first launch the app downloads the current FAA CDR database and (after you
+            point it at your X-Plane 12 folder) imports routes into `Output/FMS plans/`.
+          releaseDraft: false
+          prerelease: false
