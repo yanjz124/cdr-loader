@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 const AIRPORTS_CSV: &str = include_str!("../resources/airports.csv");
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub xplane_path: Option<String>,
     pub profiles: Vec<Profile>,
@@ -41,7 +41,11 @@ pub struct LedgerEntry {
     pub rcode: String,
     pub files: Vec<LedgerFile>,
     pub imported_at: String,
+    /// FAA database effective date the `.fms` was generated from.
     pub effective: Option<String>,
+    /// Navdata AIRAC cycle used to resolve coordinates.
+    #[serde(default)]
+    pub cycle: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

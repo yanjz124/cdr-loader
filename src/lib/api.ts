@@ -105,6 +105,22 @@ export interface LedgerEntry {
   files: LedgerFile[];
   importedAt: string;
   effective: string | null;
+  cycle: string | null;
+}
+
+export interface VersionGroup {
+  effective: string | null;
+  cycle: string | null;
+  count: number;
+}
+
+export interface ImportedSummary {
+  total: number;
+  current: number;
+  outdated: number;
+  dbEffective: string | null;
+  airac: string | null;
+  groups: VersionGroup[];
 }
 
 export const api = {
@@ -131,4 +147,6 @@ export const api = {
   removeAll: (profileIds: string[]) => invoke<number>("remove_all", { profileIds }),
   refreshProfiles: () => invoke<Settings>("refresh_profiles"),
   listImported: () => invoke<LedgerEntry[]>("list_imported"),
+  importedRcodes: () => invoke<string[]>("imported_rcodes"),
+  importedSummary: () => invoke<ImportedSummary>("imported_summary"),
 };

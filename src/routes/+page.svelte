@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { api, type Cdr, type DbStatus, type Settings, type NavStatus, type PreviewReport, type LedgerEntry, type QueryResult } from "$lib/api";
+  import { listen } from "@tauri-apps/api/event";
+  import { api, type Cdr, type DbStatus, type Settings, type NavStatus, type PreviewReport, type ImportedSummary, type QueryResult } from "$lib/api";
 
   let settings = $state<Settings | null>(null);
   let db = $state<DbStatus | null>(null);
@@ -15,13 +16,17 @@
   let preview = $state<PreviewReport | null>(null);
   let chosenProfiles = $state<Record<string, boolean>>({});
 
-  let imported = $state<LedgerEntry[]>([]);
-  let importedSet = $derived(new Set(imported.map((e) => e.rcode)));
+  let importedRcodes = $state<string[]>([]);
+  let summary = $state<ImportedSummary | null>(null);
+  let importedSet = $derived(new Set(importedRcodes));
+  let importedCount = $derived(summary?.total ?? 0);
 
   let busy = $state({ db: false, nav: false, query: false, preview: false, import: false, bulk: false });
   let toast = $state<{ kind: string; text: string } | null>(null);
-  let showSettings = $state(false);
+  let showSettings = $state(true);
   let bulkSel = $state<Record<string, boolean>>({});
+  let progress = $state<{ done: number; total: number } | null>(null);
+  let pending = $state<{ kind: "importAll" | "deleteAll"; count: number } | null>(null);
 
   function flash(kind: string, text: string) {
     toast = { kind, text };
@@ -32,6 +37,11 @@
     return v === "3" ? "Q-route" : v === "2" ? "RNAV" : v === "1" ? "Basic" : v;
   }
 
+  async function refreshImported() {
+    importedRcodes = await api.importedRcodes();
+    summary = await api.importedSummary();
+  }
+
   function initBulkSel() {
     for (const p of settings?.profiles ?? []) bulkSel[p.id] = p.enabled;
   }
@@ -40,9 +50,12 @@
   }
 
   onMount(async () => {
+    listen<{ done: number; total: number }>("bulk-progress", (e) => {
+      if (busy.bulk) progress = e.payload;
+    });
     settings = await api.getSettings();
     db = await api.dbStatus();
-    imported = await api.listImported();
+    await refreshImported();
     if (!settings.xplanePath) {
       detected = await api.autodetectXplane();
       if (detected.length >= 1) await chooseXplane(detected[0]); // auto-set the detected install
@@ -111,17 +124,35 @@
     }
   }
 
-  async function importAll() {
+  // Bulk actions use an in-app confirm modal (webview window.confirm is unreliable).
+  function askImportAll() {
     const ids = selectedBulkIds();
     if (!ids.length) return flash("err", "Select at least one add-on for bulk actions.");
     if (!nav?.loaded) return flash("err", "Navdata not loaded.");
     const n = results?.total ?? 0;
     if (!n) return flash("err", "No routes match the current filter.");
-    if (!confirm(`Import all ${n.toLocaleString()} matching route(s) into Output/FMS plans? This writes ${n.toLocaleString()} .fms files.`)) return;
+    pending = { kind: "importAll", count: n };
+  }
+  function askDeleteAll() {
+    if (!importedCount) return;
+    pending = { kind: "deleteAll", count: importedCount };
+  }
+  async function confirmPending() {
+    const p = pending;
+    pending = null;
+    if (!p) return;
+    if (p.kind === "importAll") await runImportAll();
+    else await runDeleteAll();
+  }
+
+  async function runImportAll() {
+    const ids = selectedBulkIds();
+    const n = results?.total ?? 0;
     busy.bulk = true;
+    progress = { done: 0, total: n };
     try {
       const r = await api.importAll(buildFilter(), ids);
-      imported = await api.listImported();
+      await refreshImported();
       const extra = r.routesWithUnresolved ? `, ${r.routesWithUnresolved} with unresolved fixes` : "";
       const fail = r.failed ? `, ${r.failed} failed` : "";
       flash(r.routesWithUnresolved ? "warn" : "ok", `Imported ${r.imported.toLocaleString()} route(s)${fail}${extra}.`);
@@ -129,31 +160,32 @@
       flash("err", `${e}`);
     } finally {
       busy.bulk = false;
+      progress = null;
     }
   }
 
   async function updateAllImported() {
-    if (!imported.length) return flash("err", "Nothing imported yet.");
+    if (!importedCount) return flash("err", "Nothing imported yet.");
     if (!nav?.loaded) return flash("err", "Navdata not loaded.");
     busy.bulk = true;
+    progress = { done: 0, total: importedCount };
     try {
       const r = await api.updateAll([]);
-      imported = await api.listImported();
+      await refreshImported();
       flash("ok", `Updated ${r.imported.toLocaleString()} imported route(s) to AIRAC ${nav.cycle}.`);
     } catch (e) {
       flash("err", `${e}`);
     } finally {
       busy.bulk = false;
+      progress = null;
     }
   }
 
-  async function deleteAllImported() {
-    if (!imported.length) return;
-    if (!confirm(`Delete all ${imported.length} imported .fms file(s) from Output/FMS plans?`)) return;
+  async function runDeleteAll() {
     busy.bulk = true;
     try {
       const n = await api.removeAll([]);
-      imported = await api.listImported();
+      await refreshImported();
       flash("ok", `Deleted ${n} file(s).`);
     } catch (e) {
       flash("err", `${e}`);
@@ -190,7 +222,7 @@
     busy.import = true;
     try {
       const r = await api.importRoute(selected.rcode, ids);
-      imported = await api.listImported();
+      await refreshImported();
       const w = r.warnings.length ? ` (${r.warnings.length} warning${r.warnings.length > 1 ? "s" : ""})` : "";
       const u = r.unresolved ? `, ${r.unresolved} unresolved fix(es)` : "";
       flash(r.unresolved ? "warn" : "ok", `Imported ${r.rcode}${u}${w}. Type "${r.rcode}" into CO ROUTE/CO RTE.`);
@@ -204,7 +236,7 @@
   async function doRemove(rcode: string) {
     try {
       await api.removeRoute(rcode, []);
-      imported = await api.listImported();
+      await refreshImported();
       flash("ok", `Removed ${rcode}.`);
     } catch (e) {
       flash("err", `${e}`);
@@ -346,16 +378,15 @@
           {/each}
         </div>
         <div class="bulk-actions">
-          <button class="primary" disabled={busy.bulk || !nav?.loaded} onclick={importAll}>
+          <button class="primary" disabled={busy.bulk || !nav?.loaded} onclick={askImportAll}>
             Import all {results.total.toLocaleString()} matching
           </button>
-          <button disabled={busy.bulk || !nav?.loaded || !imported.length} onclick={updateAllImported}>
-            Update all imported ({imported.length})
+          <button disabled={busy.bulk || !nav?.loaded || !importedCount} onclick={updateAllImported}>
+            Update all imported ({importedCount})
           </button>
-          <button class="danger" disabled={busy.bulk || !imported.length} onclick={deleteAllImported}>
-            Delete all ({imported.length})
+          <button class="danger" disabled={busy.bulk || !importedCount} onclick={askDeleteAll}>
+            Delete all ({importedCount})
           </button>
-          {#if busy.bulk}<span class="dim">working…</span>{/if}
         </div>
       </div>
       <div class="table-wrap">
@@ -395,16 +426,57 @@
   </section>
 </main>
 
-{#if imported.length}
+{#if summary && summary.total}
   <section class="imported-bar">
-    <strong>Imported ({imported.length}):</strong>
-    {#each imported as e}
-      <span class="imp-chip">
-        {e.rcode}
-        <button class="x" title="remove {e.rcode}" onclick={() => doRemove(e.rcode)}>×</button>
-      </span>
-    {/each}
+    <strong>Imported: {summary.total.toLocaleString()}</strong>
+    <span class="badge ok">{summary.current.toLocaleString()} current</span>
+    {#if summary.outdated}<span class="badge warn">{summary.outdated.toLocaleString()} outdated</span>{/if}
+    <span class="dim small">live: DB {summary.dbEffective ?? "?"}{#if summary.airac} · AIRAC {summary.airac}{/if}</span>
+    <div class="ver-groups">
+      {#each summary.groups as g}
+        <span class="ver-chip" class:stale={g.effective !== summary.dbEffective || (!!summary.airac && g.cycle !== summary.airac)}>
+          DB {g.effective ?? "?"} · AIRAC {g.cycle ?? "?"} — {g.count.toLocaleString()}
+        </span>
+      {/each}
+    </div>
+    <div class="imported-actions">
+      <button disabled={busy.bulk || !nav?.loaded} onclick={updateAllImported}>Update all to current</button>
+      <button class="danger" disabled={busy.bulk} onclick={askDeleteAll}>Delete all</button>
+    </div>
   </section>
+{/if}
+
+{#if busy.bulk}
+  <div class="overlay">
+    <div class="progress-box">
+      <div class="progress-title">{progress && progress.total ? "Importing routes…" : "Working…"}</div>
+      {#if progress && progress.total}
+        <div class="progress-track"><div class="progress-fill" style="width:{Math.round((progress.done / progress.total) * 100)}%"></div></div>
+        <div class="progress-num">{progress.done.toLocaleString()} / {progress.total.toLocaleString()}</div>
+      {/if}
+    </div>
+  </div>
+{/if}
+
+{#if pending}
+  <div class="overlay" onclick={() => (pending = null)} role="presentation">
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <div class="confirm-box" onclick={(e) => e.stopPropagation()} role="dialog" tabindex="-1">
+      {#if pending.kind === "importAll"}
+        <h3>Import {pending.count.toLocaleString()} routes?</h3>
+        <p>This writes {pending.count.toLocaleString()} <code>.fms</code> files into <code>Output/FMS plans</code> for the selected add-on(s). Large batches can take a little while.</p>
+      {:else}
+        <h3>Delete all {pending.count.toLocaleString()} imported routes?</h3>
+        <p>This removes every <code>.fms</code> file CDR Loader has written. This can't be undone.</p>
+      {/if}
+      <div class="confirm-actions">
+        <button onclick={() => (pending = null)}>Cancel</button>
+        <button class={pending.kind === "deleteAll" ? "danger" : "primary"} onclick={confirmPending}>
+          {pending.kind === "deleteAll" ? "Delete all" : "Import all"}
+        </button>
+      </div>
+    </div>
+  </div>
 {/if}
 
 <svelte:window onkeydown={(e) => e.key === "Escape" && (selected = null)} />
@@ -565,6 +637,11 @@
     align-items: center; flex-wrap: wrap; z-index: 4;
   }
   .imp-chip { font-family: var(--mono); font-size: 12px; background: var(--bg-elev2); border: 1px solid var(--border); border-radius: 6px; padding: 2px 4px 2px 8px; display: inline-flex; align-items: center; gap: 4px; }
+  .badge.warn { color: var(--amber); border-color: var(--amber); }
+  .ver-groups { display: flex; gap: 6px; flex-wrap: wrap; }
+  .ver-chip { font-family: var(--mono); font-size: 11px; background: var(--bg-elev2); border: 1px solid var(--border); border-radius: 6px; padding: 2px 7px; color: var(--text-dim); }
+  .ver-chip.stale { color: var(--amber); border-color: var(--amber); }
+  .imported-actions { display: flex; gap: 8px; margin-left: auto; }
   .x { background: none; border: none; color: var(--text-dim); padding: 0 4px; font-size: 16px; line-height: 1; }
   .x:hover { color: var(--red); }
 
@@ -590,5 +667,16 @@
   .profile-picks { display: flex; gap: 14px; flex-wrap: wrap; }
   .profile-picks label { font-size: 13px; display: flex; align-items: center; gap: 5px; }
   .hint { margin-top: 14px; color: var(--text-dim); font-size: 12px; line-height: 1.5; }
+
+  .progress-box { background: var(--bg-elev); border: 1px solid var(--border); border-radius: 12px; padding: 24px 28px; min-width: 340px; text-align: center; }
+  .progress-title { margin-bottom: 14px; font-weight: 600; }
+  .progress-track { height: 10px; background: var(--bg); border: 1px solid var(--border); border-radius: 999px; overflow: hidden; }
+  .progress-fill { height: 100%; background: var(--accent); transition: width 0.2s; }
+  .progress-num { margin-top: 10px; font-family: var(--mono); color: var(--text-dim); font-size: 13px; }
+
+  .confirm-box { background: var(--bg-elev); border: 1px solid var(--border); border-radius: 12px; padding: 22px 24px; width: min(460px, 100%); }
+  .confirm-box h3 { margin: 0 0 8px; }
+  .confirm-box p { color: var(--text-dim); margin: 0 0 18px; line-height: 1.5; }
+  .confirm-actions { display: flex; justify-content: flex-end; gap: 10px; }
   code { background: var(--bg); padding: 1px 5px; border-radius: 4px; font-family: var(--mono); font-size: 12px; }
 </style>

@@ -63,11 +63,29 @@ pub fn detect_toliss(xplane_root: &Path) -> Option<PathBuf> {
         .find(|d| dir_name_lower(d).starts_with("toliss"))
 }
 
+/// X-Crafts E-Jets (E170/175/190/195), commonly installed as `Embraer E-Jets Family`.
+pub fn detect_ejets(xplane_root: &Path) -> Option<PathBuf> {
+    aircraft_dirs(xplane_root).into_iter().find(|d| {
+        let n = dir_name_lower(d);
+        n.contains("e-jets") || n.contains("ejets") || n.contains("e175") || n.contains("e190")
+    })
+}
+
+/// X-Crafts ERJ (E135/E140/E145), commonly installed as `Embraer ERJ Family`.
+pub fn detect_erj(xplane_root: &Path) -> Option<PathBuf> {
+    aircraft_dirs(xplane_root).into_iter().find(|d| {
+        let n = dir_name_lower(d);
+        n.contains("erj") || n.contains("e135") || n.contains("e145") || n.contains("e140")
+    })
+}
+
 /// Build the three default profiles, detecting which add-ons are installed.
 pub fn default_profiles(xplane_root: &Path) -> Vec<Profile> {
     let folder = fms_plans_dir(xplane_root).display().to_string();
     let zibo = detect_zibo(xplane_root);
     let toliss = detect_toliss(xplane_root);
+    let ejets = detect_ejets(xplane_root);
+    let erj = detect_erj(xplane_root);
 
     vec![
         Profile {
@@ -91,11 +109,29 @@ pub fn default_profiles(xplane_root: &Path) -> Vec<Profile> {
         Profile {
             id: "toliss".into(),
             name: "ToLiss Airbus".into(),
-            folder,
+            folder: folder.clone(),
             format: "fms_v11".into(),
             enabled: toliss.is_some(),
             installed: toliss.is_some(),
             aircraft_path: toliss.map(|p| p.display().to_string()),
+        },
+        Profile {
+            id: "xcrafts".into(),
+            name: "X-Crafts E-Jets (E170/175/190/195)".into(),
+            folder: folder.clone(),
+            format: "fms_v11".into(),
+            enabled: ejets.is_some(),
+            installed: ejets.is_some(),
+            aircraft_path: ejets.map(|p| p.display().to_string()),
+        },
+        Profile {
+            id: "xcrafts_erj".into(),
+            name: "X-Crafts ERJ (E135/E145)".into(),
+            folder,
+            format: "fms_v11".into(),
+            enabled: erj.is_some(),
+            installed: erj.is_some(),
+            aircraft_path: erj.map(|p| p.display().to_string()),
         },
     ]
 }

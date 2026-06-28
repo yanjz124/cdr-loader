@@ -282,7 +282,7 @@ fn real_detect_and_bulk() {
         cdr("ABQATLER", "KABQ", "KATL", "KABQ CNX J15 CME BGS SAT Q24 LSU SHYRE HOBTT3 KATL"),
     ];
     let rcodes = vec!["ABECLTGV".to_string(), "ABQATLER".to_string()];
-    let rep = crate::importer::import_many(&mut inner, &rcodes, &["zibo".to_string()]).unwrap();
+    let rep = crate::importer::import_many(&mut inner, &rcodes, &["zibo".to_string()], |_, _| {}).unwrap();
     eprintln!("bulk: {:?}", rep);
     assert_eq!(rep.imported, 2);
     assert_eq!(rep.failed, 0);

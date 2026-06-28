@@ -76,7 +76,13 @@ fn write_route(targets: &[(String, String)], fname: &str, content: &str) -> Resu
     Ok(written)
 }
 
-fn ledger_put(inner: &mut Inner, rcode: &str, mut files: Vec<LedgerFile>, effective: Option<String>) {
+fn ledger_put(
+    inner: &mut Inner,
+    rcode: &str,
+    mut files: Vec<LedgerFile>,
+    effective: Option<String>,
+    cycle: Option<String>,
+) {
     if let Some(prev) = inner.ledger.entries.get(rcode) {
         for f in &prev.files {
             if !files.iter().any(|w| w.path == f.path) {
@@ -91,6 +97,7 @@ fn ledger_put(inner: &mut Inner, rcode: &str, mut files: Vec<LedgerFile>, effect
             files,
             imported_at: Utc::now().format("%Y-%m-%d %H:%M").to_string(),
             effective,
+            cycle,
         },
     );
 }
@@ -108,7 +115,8 @@ pub fn import(inner: &mut Inner, rcode: &str, profile_ids: &[String]) -> Result<
     let written = write_route(&tgts, &fname, &fms)?;
     let key = fname.trim_end_matches(".fms").to_string();
     let effective = crate::cdr_db::load_meta(&inner.data_dir).effective;
-    ledger_put(inner, &key, written.clone(), effective);
+    let cycle = inner.navdata.as_ref().map(|n| n.cycle.clone());
+    ledger_put(inner, &key, written.clone(), effective, cycle);
     inner.save_ledger()?;
 
     Ok(ImportReport {
@@ -120,8 +128,15 @@ pub fn import(inner: &mut Inner, rcode: &str, profile_ids: &[String]) -> Result<
     })
 }
 
-/// Import many routes into the selected profiles. Ledger is saved once at the end.
-pub fn import_many(inner: &mut Inner, rcodes: &[String], profile_ids: &[String]) -> Result<BulkReport> {
+/// Import many routes into the selected profiles, reporting progress via `progress(done, total)`.
+/// Ledger is saved once at the end. Each iteration's immutable render borrow ends before the
+/// mutable ledger write, so no two-phase buffering is needed.
+pub fn import_many(
+    inner: &mut Inner,
+    rcodes: &[String],
+    profile_ids: &[String],
+    mut progress: impl FnMut(usize, usize),
+) -> Result<BulkReport> {
     inner.ensure_navdata()?;
     let _ = inner.airports();
 
@@ -130,53 +145,46 @@ pub fn import_many(inner: &mut Inner, rcodes: &[String], profile_ids: &[String])
         return Err(anyhow!("no matching profiles to import into"));
     }
     let effective = crate::cdr_db::load_meta(&inner.data_dir).effective;
-
-    // Phase A: render everything (immutable borrow of inner via render_one).
-    struct Rendered {
-        key: String,
-        fname: String,
-        fms: String,
-        unresolved: usize,
-        warnings: Vec<String>,
-    }
-    let mut rendered: Vec<Rendered> = Vec::with_capacity(rcodes.len());
+    let cycle = inner.navdata.as_ref().map(|n| n.cycle.clone());
+    let total = rcodes.len();
     let mut report = BulkReport {
-        requested: rcodes.len(),
+        requested: total,
         ..Default::default()
     };
-    for rc in rcodes {
+
+    for (i, rc) in rcodes.iter().enumerate() {
         match render_one(inner, rc) {
             Ok((fms, fname, unresolved, warnings)) => {
                 let key = fname.trim_end_matches(".fms").to_string();
-                rendered.push(Rendered { key, fname, fms, unresolved, warnings });
-            }
-            Err(_) => report.failed += 1,
-        }
-    }
-
-    // Phase B: write files + update ledger (mutable).
-    for r in &rendered {
-        match write_route(&tgts, &r.fname, &r.fms) {
-            Ok(files) => {
-                ledger_put(inner, &r.key, files, effective.clone());
-                report.imported += 1;
-                report.total_unresolved += r.unresolved;
-                if r.unresolved > 0 {
-                    report.routes_with_unresolved += 1;
-                }
-                if !r.warnings.is_empty() && report.sample_warnings.len() < 10 {
-                    report.sample_warnings.push(format!("{}: {}", r.key, r.warnings[0]));
+                match write_route(&tgts, &fname, &fms) {
+                    Ok(files) => {
+                        ledger_put(inner, &key, files, effective.clone(), cycle.clone());
+                        report.imported += 1;
+                        report.total_unresolved += unresolved;
+                        if unresolved > 0 {
+                            report.routes_with_unresolved += 1;
+                        }
+                        if !warnings.is_empty() && report.sample_warnings.len() < 10 {
+                            report.sample_warnings.push(format!("{key}: {}", warnings[0]));
+                        }
+                    }
+                    Err(_) => report.failed += 1,
                 }
             }
             Err(_) => report.failed += 1,
         }
+        progress(i + 1, total);
     }
     inner.save_ledger()?;
     Ok(report)
 }
 
 /// Re-import every route currently in the ledger (e.g. after a database/AIRAC update).
-pub fn update_all(inner: &mut Inner, profile_ids: &[String]) -> Result<BulkReport> {
+pub fn update_all(
+    inner: &mut Inner,
+    profile_ids: &[String],
+    progress: impl FnMut(usize, usize),
+) -> Result<BulkReport> {
     let rcodes: Vec<String> = inner.ledger.entries.keys().cloned().collect();
     if rcodes.is_empty() {
         return Ok(BulkReport::default());
@@ -193,7 +201,7 @@ pub fn update_all(inner: &mut Inner, profile_ids: &[String]) -> Result<BulkRepor
     } else {
         profile_ids.to_vec()
     };
-    import_many(inner, &rcodes, &profiles)
+    import_many(inner, &rcodes, &profiles, progress)
 }
 
 /// Delete the `.fms` files for `rcode` (from the given profiles, or all if empty).

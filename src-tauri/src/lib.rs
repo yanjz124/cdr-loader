@@ -17,7 +17,25 @@ use profiles::Profile;
 use state::{Inner, LedgerEntry, Settings};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
+
+#[derive(Clone, serde::Serialize)]
+struct BulkProgress {
+    done: usize,
+    total: usize,
+}
+
+/// Build a throttled progress callback that emits `bulk-progress` events (~200 updates max).
+fn progress_emitter(app: tauri::AppHandle) -> impl FnMut(usize, usize) {
+    let mut last = 0usize;
+    move |done, total| {
+        let step = (total / 200).max(1);
+        if done == total || done - last >= step {
+            last = done;
+            let _ = app.emit("bulk-progress", BulkProgress { done, total });
+        }
+    }
+}
 
 type Shared = Arc<Mutex<Inner>>;
 
@@ -111,18 +129,8 @@ fn set_xplane_path(state: State<'_, Shared>, path: String) -> Result<Settings, S
     }
     let mut inner = lock(&state);
     inner.settings.xplane_path = Some(p.clone());
-    // (Re)create default profiles pointing at this install if none are configured.
-    if inner.settings.profiles.is_empty() {
-        inner.settings.profiles = profiles::default_profiles(Path::new(&p));
-    } else {
-        // keep custom profiles but refresh any whose folder is empty
-        let folder = profiles::fms_plans_dir(Path::new(&p)).display().to_string();
-        for prof in inner.settings.profiles.iter_mut() {
-            if prof.folder.trim().is_empty() {
-                prof.folder = folder.clone();
-            }
-        }
-    }
+    // Always (re)detect installed add-ons for this install.
+    inner.settings.profiles = profiles::default_profiles(Path::new(&p));
     inner.navdata = None; // force reload from the new install
     inner.save_settings().map_err(|e| e.to_string())?;
     Ok(inner.settings.clone())
@@ -233,6 +241,7 @@ fn remove_route(
 
 #[tauri::command]
 async fn import_all(
+    app: tauri::AppHandle,
     state: State<'_, Shared>,
     filter: QueryFilter,
     profile_ids: Vec<String>,
@@ -241,18 +250,23 @@ async fn import_all(
     tokio::task::spawn_blocking(move || {
         let mut inner = lock(&arc);
         let rcodes = query::matching_rcodes(&inner.cdrs, &filter);
-        importer::import_many(&mut inner, &rcodes, &profile_ids).map_err(|e| e.to_string())
+        importer::import_many(&mut inner, &rcodes, &profile_ids, progress_emitter(app))
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-async fn update_all(state: State<'_, Shared>, profile_ids: Vec<String>) -> Result<BulkReport, String> {
+async fn update_all(
+    app: tauri::AppHandle,
+    state: State<'_, Shared>,
+    profile_ids: Vec<String>,
+) -> Result<BulkReport, String> {
     let arc = state.inner().clone();
     tokio::task::spawn_blocking(move || {
         let mut inner = lock(&arc);
-        importer::update_all(&mut inner, &profile_ids).map_err(|e| e.to_string())
+        importer::update_all(&mut inner, &profile_ids, progress_emitter(app)).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -290,6 +304,67 @@ fn list_imported(state: State<'_, Shared>) -> Vec<LedgerEntry> {
     v
 }
 
+/// Just the imported route codes (lightweight; used for the "imported" markers).
+#[tauri::command]
+fn imported_rcodes(state: State<'_, Shared>) -> Vec<String> {
+    lock(&state).ledger.entries.keys().cloned().collect()
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VersionGroup {
+    effective: Option<String>,
+    cycle: Option<String>,
+    count: usize,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportedSummary {
+    total: usize,
+    current: usize,
+    outdated: usize,
+    db_effective: Option<String>,
+    airac: Option<String>,
+    groups: Vec<VersionGroup>,
+}
+
+/// Counts of imported routes by the DB/AIRAC version they were built from, and how many
+/// are current vs the live database + loaded navdata cycle.
+#[tauri::command]
+fn imported_summary(state: State<'_, Shared>) -> ImportedSummary {
+    use std::collections::HashMap;
+    let inner = lock(&state);
+    let db_eff = cdr_db::load_meta(&inner.data_dir).effective;
+    let airac = inner.navdata.as_ref().map(|n| n.cycle.clone());
+
+    let mut groups_map: HashMap<(Option<String>, Option<String>), usize> = HashMap::new();
+    let mut current = 0usize;
+    for e in inner.ledger.entries.values() {
+        *groups_map.entry((e.effective.clone(), e.cycle.clone())).or_default() += 1;
+        let eff_ok = e.effective == db_eff;
+        let cyc_ok = airac.is_none() || e.cycle == airac;
+        if eff_ok && cyc_ok {
+            current += 1;
+        }
+    }
+    let total = inner.ledger.entries.len();
+    let mut groups: Vec<VersionGroup> = groups_map
+        .into_iter()
+        .map(|((effective, cycle), count)| VersionGroup { effective, cycle, count })
+        .collect();
+    groups.sort_by(|a, b| b.count.cmp(&a.count));
+
+    ImportedSummary {
+        total,
+        current,
+        outdated: total - current,
+        db_effective: db_eff,
+        airac,
+        groups,
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -324,6 +399,8 @@ pub fn run() {
             remove_all,
             refresh_profiles,
             list_imported,
+            imported_rcodes,
+            imported_summary,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
